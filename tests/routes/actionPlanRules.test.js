@@ -61,3 +61,16 @@ describe("permisos y vencimiento", () => {
     expect(isOverdue({ ...item, dueDate: "2026-11-25T12:00:00.000Z" }, today)).toBe(false);
   });
 });
+
+describe("Pendientes generales (sin planta)", () => {
+  const general = { plantId: null, ownerUserId: 5, createdById: 1 };
+  it("solo los ven su responsable y quien lo creó (ni otro admin)", () => {
+    expect(canView({ id: 5, role: "SUPERVISOR" }, general)).toBe(true);
+    expect(canView({ id: 1, role: "ADMIN" }, general)).toBe(true);
+    expect(canView({ id: 9, role: "ADMIN" }, general)).toBe(false);
+  });
+  it("los de planta siguen igual: admin ve todos, supervisor solo los suyos", () => {
+    expect(canView({ id: 9, role: "ADMIN" }, { plantId: 3, ownerUserId: 5 })).toBe(true);
+    expect(canView({ id: 9, role: "SUPERVISOR" }, { plantId: 3, ownerUserId: 5 })).toBe(false);
+  });
+});

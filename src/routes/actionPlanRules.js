@@ -5,6 +5,7 @@
 //  - ADMIN ve todos los pendientes de la planta, crea, asigna responsable y fecha, y puede corregir el avance.
 //  - SUPERVISOR solo ve sus pendientes (donde es responsable). Puede crear pendientes para sí mismo,
 //    registrar avances (solo hacia arriba), comentar y subir evidencia.
+//  - Pendiente "General" (sin planta): solo lo ven su responsable y quien lo creó.
 
 export const CATEGORIES = ["LUBRICATION", "SAFETY", "PREDICTIVE", "AUDIT"];
 export const PRIORITIES = ["LOW", "MEDIUM", "HIGH", "CRITICAL"];
@@ -20,6 +21,7 @@ export class ActionError extends Error {
 export const isAdmin = (user) => String(user?.role || "").toUpperCase() === "ADMIN";
 
 export function canView(user, item) {
+  if (item && item.plantId === null) return item.ownerUserId === user?.id || item.createdById === user?.id;
   return isAdmin(user) || item?.ownerUserId === user?.id;
 }
 

@@ -9,6 +9,7 @@ import { uploadBufferToCloudinary, destroyCloudinaryImage } from "../lib/cloudin
 import { notifyUser } from "../notifications/notify.js";
 import { logAudit } from "../services/audit.service.js";
 import { safeTimeZone, zonedYmd } from "../utils/tzRange.js";
+import { scopePlantIds } from "../services/accessScope.js";
 import {
   CATEGORIES, ActionError, isAdmin, canView, canWork, statusFor, nextProgress, parseActionInput, isOverdue,
 } from "./actionPlanRules.js";
@@ -26,6 +27,8 @@ const USER_MINI = { select: { id: true, name: true, email: true, role: true } };
 const LIST_SELECT = {
   id: true, category: true, title: true, description: true, priority: true, status: true, progress: true,
   dueDate: true, closedAt: true, createdAt: true, updatedAt: true, ownerUserId: true, createdById: true, equipmentId: true,
+  plantId: true,
+  plant: { select: { id: true, name: true } },
   owner: USER_MINI,
   createdBy: USER_MINI,
   equipment: { select: { id: true, name: true, code: true } },
@@ -37,7 +40,7 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
   const managers = [auth, requireRole(["ADMIN", "SUPERVISOR"])];
 
   const plantToday = async (plantId) => {
-    const plant = await prisma.plant.findFirst({ where: { id: plantId }, select: { timezone: true } });
+    const plant = plantId ? await prisma.plant.findFirst({ where: { id: plantId }, select: { timezone: true } }) : null;
     return zonedYmd(new Date(), safeTimeZone(plant?.timezone));
   };
 
@@ -48,7 +51,10 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
   };
 
   async function loadItem(req, id) {
-    const item = await prisma.actionItem.findFirst({ where: { id, plantId: req.currentPlantId }, select: LIST_SELECT });
+    const item = await prisma.actionItem.findFirst({
+      where: { id, OR: [{ plantId: req.currentPlantId }, { plantId: null }] },
+      select: LIST_SELECT,
+    });
     if (!item) throw new ActionError("Pendiente no encontrado", 404);
     if (!canView(req.user, item)) throw new ActionError("Este pendiente no está asignado a ti", 403);
     return item;
@@ -63,6 +69,39 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
     return u;
   }
 
+  async function generalAssignees(actor) {
+    const scope = await scopePlantIds(prisma, actor);
+    return prisma.user.findMany({
+      where: {
+        active: true,
+        role: { in: ["ADMIN", "SUPERVISOR"] },
+        ...(scope === null ? {} : { userPlants: { some: { plantId: { in: scope.length ? scope : [-1] }, active: true } } }),
+      },
+      select: { id: true, name: true, email: true, role: true },
+      orderBy: [{ role: "desc" }, { name: "asc" }],
+    });
+  }
+
+  async function assertAssignableTo(actor, plantId, userId) {
+    if (plantId) return assertAssignable(plantId, userId);
+    const ok = (await generalAssignees(actor)).find((u) => u.id === userId);
+    if (!ok) throw new ActionError("El responsable debe ser un supervisor o administrador activo de tu organización");
+    return ok;
+  }
+
+  /** Planta destino de un alta: "general" → null; número → debe ser una de mis plantas; sin dato → la actual. */
+  async function targetPlant(req) {
+    const raw = req.body?.plantId;
+    if (raw === "general" || raw === "GENERAL" || raw === null) return null;
+    if (raw === undefined || raw === "") return req.currentPlantId || null;
+    const id = Number(raw);
+    const link = Number.isInteger(id)
+      ? await prisma.userPlant.findFirst({ where: { userId: req.user.id, plantId: id, active: true, plant: { active: true } }, select: { plantId: true } })
+      : null;
+    if (!link) throw new ActionError("No tienes acceso a esa planta");
+    return id;
+  }
+
   const decorate = (item, today) => ({ ...item, overdue: isOverdue(item, today) });
 
   // ── Lista y resumen por grupo ────────────────────────────────────────────
@@ -74,8 +113,7 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
       const scope = admin && req.query.scope === "all" ? "all" : "mine";
       const ownerFilter = Number(req.query.ownerUserId) || null;
       const where = {
-        plantId,
-        ...(scope === "mine" ? { ownerUserId: req.user.id } : ownerFilter ? { ownerUserId: ownerFilter } : {}),
+        ...(scope === "mine" ? { ownerUserId: req.user.id, OR: [{ plantId }, { plantId: null }] } : { plantId, ...(ownerFilter ? { ownerUserId: ownerFilter } : {}) }),
         ...(req.query.includeClosed === "1" ? {} : { status: { notIn: ["CANCELLED"] } }),
       };
       const today = await plantToday(plantId);
@@ -110,21 +148,22 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
       });
       const plants = links.map((l) => l.plant);
       const ids = plants.map((p) => p.id);
-      const rows = ids.length
-        ? await prisma.actionItem.findMany({
-            where: { ownerUserId: req.user.id, plantId: { in: ids }, status: { notIn: ["DONE", "CANCELLED"] } },
+      const rows = await prisma.actionItem.findMany({
+            where: { ownerUserId: req.user.id, OR: [{ plantId: { in: ids.length ? ids : [-1] } }, { plantId: null }], status: { notIn: ["DONE", "CANCELLED"] } },
             select: { id: true, title: true, category: true, priority: true, progress: true, dueDate: true, status: true, plantId: true },
             orderBy: [{ dueDate: "asc" }, { id: "asc" }],
-          })
-        : [];
+          });
       const byId = new Map(plants.map((p) => [p.id, { ...p, today: zonedYmd(new Date(), safeTimeZone(p.timezone)) }]));
+      // Generales: con la zona horaria de la planta actual (o la primera)
+      const generalTz = plants.find((p) => p.id === req.currentPlantId)?.timezone || plants[0]?.timezone;
+      byId.set(null, { id: null, name: "General", today: zonedYmd(new Date(), safeTimeZone(generalTz)) });
       const items = rows.map((r) => {
-        const p = byId.get(r.plantId);
+        const p = byId.get(r.plantId ?? null);
         const due = new Date(r.dueDate).toISOString().slice(0, 10);
         const daysLeft = Math.round((new Date(`${due}T12:00:00Z`) - new Date(`${p.today}T12:00:00Z`)) / 86_400_000);
         return { ...r, plantName: p?.name || "", overdue: isOverdue(r, p.today), daysLeft };
       });
-      const byPlant = plants
+      const byPlant = [...plants, { id: null, name: "General" }]
         .map((p) => {
           const mine = items.filter((i) => i.plantId === p.id);
           return { plantId: p.id, name: p.name, open: mine.length, overdue: mine.filter((i) => i.overdue).length, dueSoon: mine.filter((i) => !i.overdue && i.daysLeft <= 7).length };
@@ -148,7 +187,12 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
   // Responsables posibles (admin)
   router.get("/action-plan/assignees", auth, requireRole(["ADMIN"]), async (req, res) => {
     try {
-      const plantId = req.currentPlantId;
+      if (req.query.plantId === "general") return res.json({ ok: true, items: await generalAssignees(req.user) });
+      let plantId = req.currentPlantId;
+      if (req.query.plantId) {
+        req.body = { plantId: req.query.plantId };
+        plantId = await targetPlant(req);
+      }
       const users = await prisma.user.findMany({
         where: { active: true, role: { in: ["ADMIN", "SUPERVISOR"] }, userPlants: { some: { plantId, active: true } } },
         select: { id: true, name: true, email: true, role: true },
@@ -178,10 +222,10 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
   // ── Alta ─────────────────────────────────────────────────────────────────
   router.post("/action-plan", ...managers, async (req, res) => {
     try {
-      const plantId = req.currentPlantId;
-      if (!plantId) return res.status(400).json({ error: "PLANT_REQUIRED" });
-      const data = parseActionInput(req.body, { user: req.user, today: await plantToday(plantId) });
-      const owner = await assertAssignable(plantId, data.ownerUserId);
+      const plantId = await targetPlant(req);
+      const data = parseActionInput(req.body, { user: req.user, today: await plantToday(plantId || req.currentPlantId) });
+      const owner = await assertAssignableTo(req.user, plantId, data.ownerUserId);
+      if (data.equipmentId && !plantId) throw new ActionError("Un pendiente general no lleva equipo");
       if (data.equipmentId) {
         const eq = await prisma.equipment.findFirst({ where: { id: data.equipmentId, plantId }, select: { id: true } });
         if (!eq) throw new ActionError("El equipo no existe en esta planta");
@@ -208,10 +252,10 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
   // ── Edición (admin: todo; responsable: título, descripción, prioridad, grupo, equipo) ──
   router.patch("/action-plan/:id", ...managers, async (req, res) => {
     try {
-      const plantId = req.currentPlantId;
       const item = await loadItem(req, Number(req.params.id));
+      const plantId = item.plantId;
       const admin = isAdmin(req.user);
-      const data = parseActionInput(req.body, { user: req.user, existing: item, today: await plantToday(plantId) });
+      const data = parseActionInput(req.body, { user: req.user, existing: item, today: await plantToday(plantId || req.currentPlantId) });
 
       // Cancelar / reabrir (solo admin)
       if (req.body.status !== undefined) {
@@ -224,7 +268,8 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
           data.closedAt = null;
         } else throw new ActionError("Estado no válido");
       }
-      if (data.ownerUserId && data.ownerUserId !== item.ownerUserId) await assertAssignable(plantId, data.ownerUserId);
+      if (data.ownerUserId && data.ownerUserId !== item.ownerUserId) await assertAssignableTo(req.user, plantId, data.ownerUserId);
+      if (data.equipmentId && !plantId) throw new ActionError("Un pendiente general no lleva equipo");
       if (data.equipmentId) {
         const eq = await prisma.equipment.findFirst({ where: { id: data.equipmentId, plantId }, select: { id: true } });
         if (!eq) throw new ActionError("El equipo no existe en esta planta");
@@ -256,8 +301,8 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
   // ── Registrar avance (con comentario obligatorio) ────────────────────────
   router.post("/action-plan/:id/progress", ...managers, async (req, res) => {
     try {
-      const plantId = req.currentPlantId;
       const item = await loadItem(req, Number(req.params.id));
+      const plantId = item.plantId;
       if (!canWork(req.user, item)) throw new ActionError("El pendiente está cancelado", 400);
       const text = String(req.body?.comment || "").trim();
       if (text.length < 3) throw new ActionError("Describe el avance en el comentario");
@@ -305,7 +350,7 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
       const other = req.user.id === item.ownerUserId ? item.createdById : item.ownerUserId;
       if (other && other !== req.user.id) {
         notifyUser(prisma, other, {
-          plantId: req.currentPlantId, type: "ACTION_UPDATED", title: "Nuevo comentario en un pendiente",
+          plantId: item.plantId, type: "ACTION_UPDATED", title: "Nuevo comentario en un pendiente",
           message: `${item.title} · ${text.slice(0, 120)}`, link: `/action-plan?item=${item.id}`,
         }).catch((err) => logger.error("notify action comment", err));
       }
@@ -365,7 +410,7 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
     try {
       const item = await loadItem(req, Number(req.params.id));
       await prisma.actionItem.delete({ where: { id: item.id } });
-      logAudit({ plantId: req.currentPlantId, userId: req.user.id, action: "DELETE", model: "ActionItem", recordId: item.id, changes: { before: { title: item.title } }, ip: req.ip });
+      logAudit({ plantId: item.plantId, userId: req.user.id, action: "DELETE", model: "ActionItem", recordId: item.id, changes: { before: { title: item.title } }, ip: req.ip });
       return res.json({ ok: true });
     } catch (e) {
       return fail(res, e, "DELETE /action-plan/:id");

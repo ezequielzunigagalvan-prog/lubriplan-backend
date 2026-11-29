@@ -1783,9 +1783,10 @@ enum ActionPriority {
 }
 
 model ActionItem {
-  id      Int   @id @default(autoincrement())
-  plantId Int
-  plant   Plant @relation(fields: [plantId], references: [id], onDelete: Cascade)
+  id      Int    @id @default(autoincrement())
+  // Sin planta = pendiente "General" (no pertenece a una planta; lo ven su responsable y quien lo creó)
+  plantId Int?
+  plant   Plant? @relation(fields: [plantId], references: [id], onDelete: Cascade)
 
   category    ActionCategory
   title       String
