@@ -1813,16 +1813,20 @@ app.get(
 // -------------------------
 // ADMIN: ejecutar resumen de vencidas manualmente
 // -------------------------
+// Solo la planta actual: antes cualquier ADMIN disparaba el correo de vencidas de TODAS las plantas
+// (de todos los clientes).
 app.post("/api/dev/run-overdue-summary", requireAuth, requireRole(["ADMIN"]), async (req, res) => {
   try {
+    if (!req.currentPlantId) return res.status(400).json({ error: "PLANT_REQUIRED" });
     const result = await runOverdueSummaryJob({
       prisma,
-      baseUrl: process.env.APP_URL || "http://localhost:5173",
+      baseUrl: process.env.APP_BASE_URL || process.env.APP_URL || "http://localhost:5173",
+      forcePlantId: req.currentPlantId,
     });
 
     res.json(result);
   } catch (e) {
-    logger.error(e);
+    logger.error("[Correo atrasadas] envío manual", { error: e?.message });
     res.status(500).json({ error: "Error ejecutando overdue summary job" });
   }
 });

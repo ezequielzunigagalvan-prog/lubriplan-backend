@@ -14,7 +14,7 @@ export async function createAuditLog(prisma, { plantId, userId, userEmail, actio
         userEmail: userEmail ?? null,
         action: String(action),
         model: String(model),
-        recordId: Number(recordId),
+        recordId: recordId == null ? null : String(recordId), // AuditLog.recordId es texto (antes Number: fallaba y no se registraba nada)
         changes: changes ?? null,
         ip: ip ?? null,
       },
