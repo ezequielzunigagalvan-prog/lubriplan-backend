@@ -320,9 +320,11 @@ export function startMonthlyExecutiveReportScheduler({
         baseUrl,
       });
 
-      logger.info("📧 monthlyExecutiveReportJob:", result);
+      // Solo deja rastro cuando de verdad se envió (antes registraba el resultado completo cada 15 min).
+      const sent = (result?.results || []).filter((r) => r.sent);
+      if (sent.length) logger.info("[Reporte mensual] enviado", { plantas: sent.map((r) => ({ plantId: r.plantId, month: r.month })) });
     } catch (e) {
-      logger.error("❌ monthlyExecutiveReportScheduler:", e);
+      logger.error("[Reporte mensual] error", { error: e?.message });
     } finally {
       running = false;
     }

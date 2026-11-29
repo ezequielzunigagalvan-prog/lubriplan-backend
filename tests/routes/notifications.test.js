@@ -82,44 +82,68 @@ describe("notifyConditionReporter", () => {
 });
 
 describe("overdueReminder", () => {
-  it("mensajes", () => {
-    expect(technicianMessage({ overdue: 1, today: 2 })).toMatch(/^1 actividad vencida · 2 para hoy/);
-    expect(managerMessage({ overdue: 5, critical: 2, unassigned: 1 })).toBe("5 actividades vencidas · 2 en equipos críticos · 1 sin técnico");
+  const item = (name, code, daysLate) => ({ name, code, daysLate });
+
+  it("mensajes con las más atrasadas", () => {
+    expect(technicianMessage({ items: [item("Ruta A", "EQ-1", 4)], today: 2 })).toMatch(/^1 actividad atrasada · 2 para hoy: Ruta A \(EQ-1\) · 4 d\./);
+    const many = [item("A", null, 9), item("B", "B-1", 5), item("C", null, 3), item("D", null, 1)];
+    expect(managerMessage({ items: many, critical: 2, unassigned: 1 })).toBe(
+      "4 actividades atrasadas · 2 en equipo crítico · 1 sin técnico. Más atrasadas: A · 9 d; B (B-1) · 5 d; C · 3 d; y 1 más."
+    );
   });
 
-  const basePrisma = () => {
+  // Planta en CDMX; ajustes configurables por planta
+  const basePrisma = (settings = {}) => {
     const prisma = fakePrisma();
     prisma.plant = { findMany: vi.fn(async () => [{ id: 1, name: "Planta Norte", timezone: "America/Mexico_City" }]) };
-    prisma.execution = {
-      groupBy: vi.fn(async ({ where }) =>
-        where.scheduledAt.lt ? [{ technicianId: 4, _count: { _all: 3 } }, { technicianId: null, _count: { _all: 1 } }] : []
-      ),
-      count: vi.fn(async ({ where }) => (where.technicianId === null ? 1 : 2)),
+    prisma.appSettings = {
+      findUnique: vi.fn(async () => ({ plantId: 1, overdueReminderEnabled: true, overdueReminderHour: 7, overdueReminderTechnicians: true, overdueReminderManagers: true, overdueReminderSkipWeekends: false, ...settings })),
+      findFirst: vi.fn(async () => null),
     };
-    prisma.user.findMany = vi.fn(async ({ where }) =>
-      where.role === "TECHNICIAN" ? [{ id: 40, technicianId: 4 }] : [{ id: 1 }]
-    );
+    const eq = (code, crit) => ({ name: "Equipo", code, criticality: crit });
+    prisma.execution = {
+      findMany: vi.fn(async () => [
+        { scheduledAt: new Date("2026-11-18T12:00:00Z"), technicianId: 4, manualTitle: null, equipment: null, route: { name: "Ruta 1", equipment: eq("EQ-1", "ALTA") } },
+        { scheduledAt: new Date("2026-11-20T12:00:00Z"), technicianId: 4, manualTitle: null, equipment: null, route: { name: "Ruta 2", equipment: eq("EQ-2", "MEDIA") } },
+        { scheduledAt: new Date("2026-11-21T12:00:00Z"), technicianId: 4, manualTitle: null, equipment: null, route: { name: "Ruta 3", equipment: eq("EQ-3", "Crítica") } },
+        { scheduledAt: new Date("2026-11-22T12:00:00Z"), technicianId: null, manualTitle: "Manual", equipment: eq("EQ-4", "BAJA"), route: null },
+      ]),
+      groupBy: vi.fn(async () => [{ technicianId: 4, _count: { _all: 1 } }]),
+    };
+    prisma.technician = { findMany: vi.fn(async () => [{ id: 4, userId: null }]) };
+    prisma.user.findMany = vi.fn(async ({ where }) => (where.role === "TECHNICIAN" ? [{ id: 40, technicianId: 4 }] : [{ id: 1, name: "Sup" }]));
     return prisma;
   };
+  const nine = new Date("2026-11-23T15:00:00Z"); // lunes 9:00 en CDMX
 
-  it("técnico recibe sus vencidas y el supervisor el total de planta", async () => {
+  it("técnico recibe sus atrasadas y el supervisor el resumen de la planta", async () => {
     const prisma = basePrisma();
-    const now = new Date("2026-11-23T15:00:00Z"); // 9:00 en CDMX
-    const r = await runOverdueReminders({ prisma, now, hour: 7 });
-    expect(r[0]).toMatchObject({ plantId: 1, totalOverdue: 4, sent: 2 });
+    const r = await runOverdueReminders({ prisma, now: nine });
+    expect(r[0]).toMatchObject({ plantId: 1, overdue: 4, sent: 2 });
     const [tech, mgr] = prisma.created;
-    expect(tech).toMatchObject({ userId: 40, plantId: 1, type: "EXEC_OVERDUE", title: "Tienes 3 actividades vencidas" });
-    expect(mgr).toMatchObject({ userId: 1, title: "Actividades vencidas en Planta Norte" });
-    expect(mgr.message).toBe("4 actividades vencidas · 2 en equipos críticos · 1 sin técnico");
+    expect(tech).toMatchObject({ userId: 40, plantId: 1, type: "EXEC_OVERDUE", title: "Tienes 3 actividades atrasadas" });
+    expect(tech.message).toMatch(/Ruta 1 \(EQ-1\) · 5 d; Ruta 2 \(EQ-2\) · 3 d; Ruta 3 \(EQ-3\) · 2 d/);
+    expect(mgr).toMatchObject({ userId: 1, title: "Atrasadas en Planta Norte: 4" });
+    expect(mgr.message).toMatch(/^4 actividades atrasadas · 2 en equipo crítico · 1 sin técnico\./);
     // el día en hora de México empieza a las 06:00 UTC
-    expect(prisma.execution.groupBy.mock.calls[0][0].where.scheduledAt.lt.toISOString()).toBe("2026-11-23T06:00:00.000Z");
+    expect(prisma.execution.findMany.mock.calls[0][0].where.scheduledAt.lt.toISOString()).toBe("2026-11-23T06:00:00.000Z");
   });
 
-  it("no envía antes de la hora ni dos veces el mismo día", async () => {
+  it("respeta la hora, el apagado, los fines de semana y no repite el mismo día", async () => {
+    expect((await runOverdueReminders({ prisma: basePrisma({ overdueReminderHour: 10 }), now: nine }))[0].skipped).toBe("BEFORE_HOUR");
+    expect((await runOverdueReminders({ prisma: basePrisma({ overdueReminderEnabled: false }), now: nine }))[0].skipped).toBe("DISABLED");
+    const sunday = new Date("2026-11-22T15:00:00Z");
+    expect((await runOverdueReminders({ prisma: basePrisma({ overdueReminderSkipWeekends: true }), now: sunday }))[0].skipped).toBe("WEEKEND");
     const prisma = basePrisma();
-    expect((await runOverdueReminders({ prisma, now: new Date("2026-11-23T11:00:00Z"), hour: 7 }))[0].skipped).toBe("BEFORE_WINDOW");
     prisma.notification.findFirst = vi.fn(async () => ({ id: 99 }));
-    const r = await runOverdueReminders({ prisma, now: new Date("2026-11-23T15:00:00Z"), hour: 7 });
-    expect(r[0].sent).toBe(0);
+    expect((await runOverdueReminders({ prisma, now: nine }))[0].sent).toBe(0);
+  });
+
+  it("solo a supervisores si así está configurado; 'enviar ahora' ignora hora y repetición", async () => {
+    const onlyMgr = basePrisma({ overdueReminderTechnicians: false });
+    expect((await runOverdueReminders({ prisma: onlyMgr, now: nine }))[0].sent).toBe(1);
+    const forced = basePrisma({ overdueReminderHour: 23 });
+    forced.notification.findFirst = vi.fn(async () => ({ id: 99 }));
+    expect((await runOverdueReminders({ prisma: forced, now: nine, plantId: 1, force: true }))[0].sent).toBe(2);
   });
 });

@@ -63,6 +63,15 @@ model AppSettings {
   // =========================
   requiresPhotoOLP Boolean @default(false)
 
+  // =========================
+  // Recordatorio diario de actividades atrasadas
+  // =========================
+  overdueReminderEnabled      Boolean @default(true)
+  overdueReminderHour         Int     @default(7) // hora local de la planta (0-23)
+  overdueReminderTechnicians  Boolean @default(true) // campana: cada técnico, sus atrasadas
+  overdueReminderManagers     Boolean @default(true) // campana: supervisores y admins, resumen de la planta
+  overdueReminderSkipWeekends Boolean @default(false)
+
   createdAt DateTime @default(now())
   updatedAt DateTime @updatedAt
 }

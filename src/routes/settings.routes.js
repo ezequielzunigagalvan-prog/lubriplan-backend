@@ -5,8 +5,10 @@ import express from "express";
 import { logger } from "../config/logger.js";
 import { logAudit } from "../services/audit.service.js";
 import { getPlantSettings, savePlantSettings, SETTING_KEYS } from "../services/plantSettings.js";
+import { previewOverdueReminder, runOverdueReminders } from "../jobs/overdueReminder.job.js";
 
 const TYPES = {
+  overdueReminderHour: { type: "int", min: 0, max: 23 },
   overloadWindowDays: { type: "int", min: 1, max: 60 },
   overloadOverdueLookbackDays: { type: "int", min: 1, max: 365 },
   overloadCapacityPerDay: { type: "int", min: 1, max: 50 },
@@ -27,6 +29,10 @@ const LABELS = {
   monthlyReportEmailEnabled: "reporte mensual",
   monthlyTechSummaryEnabled: "resumen mensual a técnicos",
   requiresPhotoOLP: "foto en órdenes preventivas",
+  overdueReminderEnabled: "recordatorio diario de atrasadas",
+  overdueReminderTechnicians: "recordatorio a técnicos",
+  overdueReminderManagers: "recordatorio a supervisores y administradores",
+  overdueReminderSkipWeekends: "sin recordatorio en fin de semana",
 };
 
 /** Valida el cuerpo y devuelve { data } o { error }. */
@@ -106,6 +112,32 @@ export default function settingsRoutes({ prisma, auth, requireRole }) {
     } catch (e) {
       logger.error("PATCH /settings error:", e);
       return res.status(500).json({ error: "Error guardando ajustes" });
+    }
+  });
+
+  // GET /api/settings/overdue-reminder/preview — qué se enviaría hoy en la planta actual
+  router.get("/settings/overdue-reminder/preview", auth, requireRole(["ADMIN"]), async (req, res) => {
+    try {
+      const plantId = req.currentPlantId;
+      if (!plantId) return res.status(400).json({ error: "PLANT_REQUIRED" });
+      return res.json({ ok: true, preview: await previewOverdueReminder(prisma, plantId) });
+    } catch (e) {
+      logger.error("[Ajustes] vista previa del recordatorio", { error: e?.message });
+      return res.status(500).json({ error: "No se pudo calcular la vista previa" });
+    }
+  });
+
+  // POST /api/settings/overdue-reminder/send — enviar el recordatorio de hoy ya (solo esta planta)
+  router.post("/settings/overdue-reminder/send", auth, requireRole(["ADMIN"]), async (req, res) => {
+    try {
+      const plantId = req.currentPlantId;
+      if (!plantId) return res.status(400).json({ error: "PLANT_REQUIRED" });
+      const [r] = await runOverdueReminders({ prisma, plantId, force: true });
+      logAudit({ plantId, userId: req.user?.id, action: "UPDATE", model: "AppSettings", recordId: plantId, changes: { after: { recordatorioEnviadoManual: r?.sent ?? 0 } }, ip: req.ip });
+      return res.json({ ok: true, overdue: r?.overdue ?? 0, sent: r?.sent ?? 0 });
+    } catch (e) {
+      logger.error("[Ajustes] envío manual del recordatorio", { error: e?.message });
+      return res.status(500).json({ error: "No se pudo enviar el recordatorio" });
     }
   });
 

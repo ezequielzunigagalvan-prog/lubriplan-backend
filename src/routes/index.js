@@ -11,7 +11,6 @@ import conditionReportsRoutes from "./conditionReports.routes.js";
 import notificationsRoutes from "./notifications.routes.js";
 import adminLinksRoutes from "./admin.links.routes.js";
 import realtimeRoutes from "./realtime.routes.js";
-import settingsRoutes from "./settings.routes.js";
 
 // ✅ NUEVOS ROUTERS
 import dashboardRoutes from "./dashboard.routes.js";
@@ -74,15 +73,7 @@ export function mountRoutes(app, { prisma }) {
   app.use("/api", adminLinksRoutes({ prisma, auth: requireAuth }));
   app.use("/api", realtimeRoutes({ auth: requireAuth }));
 
- // ✅ SETTINGS (GLOBAL)
-app.use(
-  "/api/settings",
-  settingsRoutes({
-    prisma,
-    auth: requireAuth,
-    requireRole,
-  })
-);
+  // Ajustes: se registran en src/index.js (/api/settings); aquí quedaban duplicados en /api/settings/settings.
 
   // ========================
   // ✅ DASHBOARD (YA NO 404)

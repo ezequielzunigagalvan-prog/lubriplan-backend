@@ -1,20 +1,17 @@
-﻿import { sendOverdueSummaryEmail } from "../services/email/email.service.js";
+import { sendOverdueSummaryEmail } from "../services/email/email.service.js";
 import { logger } from "../config/logger.js";
+import { getPlantSettings } from "../services/plantSettings.js";
+import { safeTimeZone, zonedStartOfDay, zonedYmd } from "../utils/tzRange.js";
+
+// Correo diario de atrasadas a supervisores y administradores.
+// Usa los mismos ajustes por planta que el recordatorio de la campana (encendido, hora, fines de semana)
+// más el interruptor del correo. "Hoy" se calcula en la zona horaria de la planta
+// (antes se usaba la medianoche del servidor: de noche contaba las de hoy como atrasadas).
 
 const DEFAULT_HOUR = Number(process.env.OVERDUE_SUMMARY_HOUR || 8);
 
 function up(v) {
   return String(v || "").trim().toUpperCase();
-}
-
-function startOfDaySafe(d = new Date()) {
-  const x = new Date(d);
-  x.setHours(0, 0, 0, 0);
-  return x;
-}
-
-function ymLocal(d = new Date()) {
-  return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
 }
 
 function getLocalParts(date = new Date(), timezone = "America/Mexico_City") {
@@ -71,10 +68,14 @@ async function markSentToday({ prisma, plantId, dateKey }) {
   });
 }
 
-async function canSendToday({ prisma, plantId, timezone, hour = DEFAULT_HOUR }) {
+async function canSendToday({ prisma, plantId, timezone }) {
   const now = new Date();
   const { dateKey, hour: localHour } = getLocalParts(now, timezone);
-  if (localHour < hour) return { ok: false, dateKey, reason: "BEFORE_WINDOW" };
+  const s = await getPlantSettings(prisma, plantId);
+  if (!s.overdueReminderEnabled || !s.overdueSummaryEmailEnabled) return { ok: false, dateKey, reason: "DISABLED" };
+  const weekday = new Intl.DateTimeFormat("en-US", { timeZone: timezone, weekday: "short" }).format(now);
+  if (s.overdueReminderSkipWeekends && (weekday === "Sat" || weekday === "Sun")) return { ok: false, dateKey, reason: "WEEKEND" };
+  if (localHour < Number(s.overdueReminderHour ?? DEFAULT_HOUR)) return { ok: false, dateKey, reason: "BEFORE_WINDOW" };
 
   const alreadySent = await wasSentToday({ prisma, plantId, dateKey });
   if (alreadySent) return { ok: false, dateKey, reason: "ALREADY_SENT_TODAY" };
@@ -89,9 +90,7 @@ export async function runOverdueSummaryJob({
 }) {
   if (!prisma) throw new Error("runOverdueSummaryJob: prisma is required");
 
-  const today = startOfDaySafe(new Date());
   const now = new Date();
-  const month = ymLocal(now);
 
   const plants = await prisma.plant.findMany({
     where: {
@@ -109,11 +108,15 @@ export async function runOverdueSummaryJob({
 
   for (const plant of plants) {
     try {
+      const tz = safeTimeZone(plant.timezone || "America/Mexico_City");
+      const plantYmd = zonedYmd(now, tz);
+      const plantToday = zonedStartOfDay(plantYmd, tz);
+      const plantMonth = plantYmd.slice(0, 7);
       const overdueItems = await prisma.execution.findMany({
         where: {
           plantId: plant.id,
-          scheduledAt: { lt: today },
-          status: { not: "COMPLETED" },
+          scheduledAt: { lt: plantToday },
+          status: { in: ["PENDING", "OVERDUE"] },
         },
         select: {
           id: true,
@@ -191,8 +194,8 @@ export async function runOverdueSummaryJob({
       });
 
       const dashboardUrl = baseUrl
-        ? `${String(baseUrl).replace(/\/$/, "")}/activities?status=OVERDUE&month=${encodeURIComponent(month)}`
-        : `/activities?status=OVERDUE&month=${encodeURIComponent(month)}`;
+        ? `${String(baseUrl).replace(/\/$/, "")}/activities?filter=overdue`
+        : `/activities?filter=overdue`;
 
       const sendResult = await sendOverdueSummaryEmail({
         prisma,
@@ -203,7 +206,7 @@ export async function runOverdueSummaryJob({
           criticalOverdue,
           unassignedOverdue,
           generatedAt: new Date(),
-          month,
+          month: plantMonth,
           topOverdue,
           link: dashboardUrl,
         },
@@ -222,7 +225,7 @@ export async function runOverdueSummaryJob({
           : 0,
       });
     } catch (error) {
-      logger.error(`❌ overdueSummaryJob plant ${plant?.id}:`, error);
+      logger.error("[Correo atrasadas] error en planta", { plantId: plant?.id, error: error?.message });
 
       results.push({
         plantId: plant?.id ?? null,
@@ -262,7 +265,6 @@ export async function runScheduledOverdueSummaryJob({
       prisma,
       plantId: plant.id,
       timezone: plant.timezone || "America/Mexico_City",
-      hour: sendHour,
     });
 
     if (!gate.ok) {
@@ -304,9 +306,10 @@ export function startOverdueSummaryScheduler({
         baseUrl,
         sendHour,
       });
-      logger.info("📧 overdueSummaryScheduler:", result);
+      const sent = (result?.results || []).filter((r) => r.sent);
+      if (sent.length) logger.info("[Correo atrasadas] enviado", { plantas: sent.map((r) => ({ plantId: r.plantId, atrasadas: r.totalOverdue, destinatarios: r.recipients })) });
     } catch (e) {
-      logger.error("❌ overdueSummaryScheduler:", e);
+      logger.error("[Correo atrasadas] error", { error: e?.message });
     } finally {
       running = false;
     }
@@ -315,6 +318,6 @@ export function startOverdueSummaryScheduler({
   setTimeout(run, 20_000);
   const interval = setInterval(run, 15 * 60 * 1000);
 
-  logger.info(`✅ Overdue Summary scheduler iniciado (hora local objetivo: ${sendHour}:00)`);
+  logger.info("[Correo atrasadas] programado (hora configurable por planta en Ajustes)");
   return interval;
 }
