@@ -1,6 +1,7 @@
 ﻿// routes/plants.routes.js
 import express from "express";
 import { logger } from "../config/logger.js";
+import { logAudit } from "../services/audit.service.js";
 
 function isValidTimeZone(value) {
   try {
@@ -94,6 +95,15 @@ export default function plantsRoutes({ prisma, auth, requireRole }) {
       const plant = await prisma.plant.findUnique({
         where: { id: plantId },
         select: { id: true, name: true, timezone: true, active: true },
+      });
+      logAudit({
+        plantId,
+        userId: req.user.id,
+        action: "UPDATE",
+        model: "Plant",
+        recordId: plantId,
+        changes: { before: Object.fromEntries(Object.keys(data).map((k) => [k, before?.[k]])), after: data },
+        ip: req.ip,
       });
 
       return res.json({ ok: true, plant });
@@ -196,12 +206,26 @@ export default function plantsRoutes({ prisma, auth, requireRole }) {
 
       const data = {};
       if (name != null) {
-        const cleanName = String(name).trim();
-        if (!cleanName) return res.status(400).json({ ok: false, error: "Nombre inválido" });
+        const cleanName = String(name).trim().slice(0, 120);
+        if (cleanName.length < 2) return res.status(400).json({ ok: false, error: "Escribe el nombre de la planta" });
         data.name = cleanName;
       }
-      if (timezone != null) data.timezone = String(timezone).trim() || "America/Mexico_City";
-      if (active != null) data.active = Boolean(active);
+      if (timezone != null) {
+        const tz = String(timezone).trim() || "America/Mexico_City";
+        try {
+          new Intl.DateTimeFormat("es-MX", { timeZone: tz }).format(new Date());
+        } catch {
+          return res.status(400).json({ ok: false, error: "Zona horaria inválida" });
+        }
+        data.timezone = tz;
+      }
+      // Activar o desactivar una planta solo desde la consola del dueño de la plataforma.
+      if (active != null) {
+        if (req.user?.isPlatformOwner !== true) return res.status(403).json({ ok: false, error: "Solo el dueño de la plataforma puede activar o desactivar plantas" });
+        data.active = Boolean(active);
+      }
+      if (!Object.keys(data).length) return res.status(400).json({ ok: false, error: "Nada que cambiar" });
+      const before = await prisma.plant.findUnique({ where: { id: plantId }, select: { name: true, timezone: true, active: true } });
 
       const plant = await prisma.plant.update({
         where: { id: plantId },
