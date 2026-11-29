@@ -127,7 +127,7 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
       const byPlant = plants
         .map((p) => {
           const mine = items.filter((i) => i.plantId === p.id);
-          return { plantId: p.id, name: p.name, open: mine.length, overdue: mine.filter((i) => i.overdue).length };
+          return { plantId: p.id, name: p.name, open: mine.length, overdue: mine.filter((i) => i.overdue).length, dueSoon: mine.filter((i) => !i.overdue && i.daysLeft <= 7).length };
         })
         .filter((p) => p.open);
       return res.json({
@@ -137,7 +137,8 @@ export default function actionPlanRoutes({ prisma, auth, requireRole }) {
         dueSoon: items.filter((i) => !i.overdue && i.daysLeft <= 7).length,
         byPlant,
         // vencidos primero, luego por fecha compromiso
-        items: [...items].sort((a, b) => Number(b.overdue) - Number(a.overdue) || a.daysLeft - b.daysLeft).slice(0, 6),
+        // todos mis abiertos (el tablero los agrupa por planta), vencidos primero
+        items: [...items].sort((a, b) => Number(b.overdue) - Number(a.overdue) || a.daysLeft - b.daysLeft).slice(0, 60),
       });
     } catch (e) {
       return fail(res, e, "GET /action-plan/my-summary");
